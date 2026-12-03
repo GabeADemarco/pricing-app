@@ -1,4 +1,4 @@
-"""exportar-clasica: same MLA on Web+PVP prli must appear once (layout unchanged)."""
+"""exportar-clasica: same MLA on Web+PVP prli must appear once."""
 
 from __future__ import annotations
 
@@ -96,12 +96,10 @@ class TestExportarClasicaMlaDedupe:
         _seed_dual_prli_same_mla(db)
         response = _call_clasica(db, tipo_cuotas="clasica", redondear=False)
         wb = load_workbook(BytesIO(_response_bytes(response)))
-        ws = wb.active
-        # Layout unchanged: Código/EAN, Precio, ID Moneda, then MLA columns.
-        assert [c.value for c in ws[1]] == ["Código/EAN", "Precio", "ID Moneda", "MLA 1"]
-        data = list(ws.iter_rows(min_row=2, values_only=True))
-        assert len(data) == 1
-        assert data[0][0] == "EAN-DUP"
-        assert data[0][3] == "MLA-SAME"
-        # No second MLA column with the duplicate.
-        assert len(data[0]) == 4
+        ws = wb["Clasica"]
+        # Multi-hoja layout: EAN, MLA, Monto — one row per MLA.
+        assert [c.value for c in ws[1]] == ["EAN", "MLA", "Monto"]
+        data_rows = list(ws.iter_rows(min_row=2, values_only=True))
+        mla_cells = [row[1] for row in data_rows if row[1]]
+        assert mla_cells.count("MLA-SAME") == 1
+        assert len(mla_cells) == 1

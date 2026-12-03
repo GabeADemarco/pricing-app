@@ -130,12 +130,25 @@ export default function ExportModal({
   const [aplicarFiltros, setAplicarFiltros] = useState(true);
   const [redondear, setRedondear] = useState(true); // Redondear precios ARS a múltiplo de 10
   const [porcentajeClasica, setPorcentajeClasica] = useState('0');
-  const [tipoCuotas, setTipoCuotas] = useState('clasica'); // clasica, 3, 6, 9, 12
+  // Multi-select por solapa (estado independiente Clásica vs PVP). Orden fijo al exportar.
+  const [tiposClasica, setTiposClasica] = useState({
+    clasica: true,
+    '3': false,
+    '6': false,
+    '9': false,
+    '12': false,
+  });
   const [formatoRebate, setFormatoRebate] = useState('nuevo'); // nuevo, tradicional
   const [tipoCuotasRebate, setTipoCuotasRebate] = useState('clasica'); // clasica, 3, 6, 9, 12
   const [porcentajeRebateCuotas, setPorcentajeRebateCuotas] = useState('1.5'); // % rebate para cuotas
   const [offsetPvpLleno, setOffsetPvpLleno] = useState('0'); // % offset sobre precio cuotas para PVP LLENO
-  const [tipoCuotasPVP, setTipoCuotasPVP] = useState('pvp'); // pvp, pvp_3, pvp_6, pvp_9, pvp_12
+  const [tiposPVP, setTiposPVP] = useState({
+    pvp: true,
+    pvp_3: false,
+    pvp_6: false,
+    pvp_9: false,
+    pvp_12: false,
+  });
   const [porcentajePVP, setPorcentajePVP] = useState('0');
   const [monedaClasica, setMonedaClasica] = useState('ARS'); // ARS o USD
   const [monedaPVP, setMonedaPVP] = useState('ARS'); // ARS o USD
@@ -467,10 +480,27 @@ export default function ExportModal({
     }
   };
 
+  const ordenTiposClasica = ['clasica', '3', '6', '9', '12'];
+  const ordenTiposPVP = ['pvp', 'pvp_3', 'pvp_6', 'pvp_9', 'pvp_12'];
+
+  const toggleTipoClasica = (key) => {
+    setTiposClasica((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const toggleTipoPVP = (key) => {
+    setTiposPVP((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
   const exportarClasica = async () => {
+    const seleccion = ordenTiposClasica.filter((k) => tiposClasica[k]);
+    if (seleccion.length === 0) {
+      showToast('Seleccioná al menos un tipo de precio', 'error');
+      return;
+    }
     setExportando(true);
     try {
-      let params = `porcentaje_adicional=${parseFloat(porcentajeClasica.toString().replace(',', '.')) || 0}&tipo_cuotas=${tipoCuotas}&redondear=${redondear}`;
+      const tipoCuotasCsv = encodeURIComponent(seleccion.join(','));
+      let params = `porcentaje_adicional=${parseFloat(porcentajeClasica.toString().replace(',', '.')) || 0}&tipo_cuotas=${tipoCuotasCsv}&redondear=${redondear}`;
 
       // Agregar currency_id y offset_dolar
       const currencyId = monedaClasica === 'USD' ? 2 : 1;
@@ -493,13 +523,9 @@ export default function ExportModal({
       const response = await pedirExport('/exportar-clasica', params);
 
       const timestamp = toLocalTimestamp();
-
-      // Determinar nombre del archivo según tipo de cuotas
-      let nombreBase = 'clasica';
-      if (tipoCuotas === '3') nombreBase = '3_cuotas';
-      else if (tipoCuotas === '6') nombreBase = '6_cuotas';
-      else if (tipoCuotas === '9') nombreBase = '9_cuotas';
-      else if (tipoCuotas === '12') nombreBase = '12_cuotas';
+      const nombreBase = seleccion.length === 1
+        ? ({ clasica: 'clasica', '3': '3_cuotas', '6': '6_cuotas', '9': '9_cuotas', '12': '12_cuotas' }[seleccion[0]] || 'clasica')
+        : 'clasica_multi';
 
       descargarBlob(response.data, `${nombreBase}_${timestamp}.xlsx`);
       showToast('Exportación completada');
@@ -637,9 +663,15 @@ export default function ExportModal({
   };
 
   const exportarPVP = async () => {
+    const seleccion = ordenTiposPVP.filter((k) => tiposPVP[k]);
+    if (seleccion.length === 0) {
+      showToast('Seleccioná al menos un tipo de precio', 'error');
+      return;
+    }
     setExportando(true);
     try {
-      let params = `porcentaje_adicional=${parseFloat(porcentajePVP.toString().replace(',', '.')) || 0}&tipo_cuotas=${tipoCuotasPVP}&redondear=${redondear}`;
+      const tipoCuotasCsv = encodeURIComponent(seleccion.join(','));
+      let params = `porcentaje_adicional=${parseFloat(porcentajePVP.toString().replace(',', '.')) || 0}&tipo_cuotas=${tipoCuotasCsv}&redondear=${redondear}`;
 
       // Agregar currency_id y offset_dolar
       const currencyId = monedaPVP === 'USD' ? 2 : 1;
@@ -661,13 +693,15 @@ export default function ExportModal({
 
       const response = await pedirExport('/exportar-clasica', params);
       const timestamp = toLocalTimestamp();
-
-      // Determinar nombre del archivo según tipo de cuotas
-      let nombreBase = 'pvp';
-      if (tipoCuotasPVP === 'pvp_3') nombreBase = 'pvp_3_cuotas';
-      else if (tipoCuotasPVP === 'pvp_6') nombreBase = 'pvp_6_cuotas';
-      else if (tipoCuotasPVP === 'pvp_9') nombreBase = 'pvp_9_cuotas';
-      else if (tipoCuotasPVP === 'pvp_12') nombreBase = 'pvp_12_cuotas';
+      const nombreBase = seleccion.length === 1
+        ? ({
+          pvp: 'pvp',
+          pvp_3: 'pvp_3_cuotas',
+          pvp_6: 'pvp_6_cuotas',
+          pvp_9: 'pvp_9_cuotas',
+          pvp_12: 'pvp_12_cuotas',
+        }[seleccion[0]] || 'pvp')
+        : 'pvp_multi';
 
       descargarBlob(response.data, `${nombreBase}_${timestamp}.xlsx`);
       showToast('Exportación completada');
@@ -1283,22 +1317,29 @@ export default function ExportModal({
               {renderRedondeoCheckbox()}
 
               <p className={styles.description}>
-                Exporta precios de Clásica. Si el producto tiene rebate activo, aplica el % sobre el precio rebate. Si no, exporta el precio clásica original.
+                Exporta precios de Clásica. Podés tildar varios tipos: el Excel trae una hoja por cada uno (EAN, MLA, Monto). Si el producto tiene rebate activo, aplica el % sobre el precio rebate en la hoja Clásica.
               </p>
 
               <div className={styles.formGroup}>
-                <label className={styles.label}>Tipo de precio a exportar:</label>
-                <select
-                  value={tipoCuotas}
-                  onChange={(e) => setTipoCuotas(e.target.value)}
-                  className={styles.input}
-                >
-                  <option value="clasica">Clásica</option>
-                  <option value="3">3 Cuotas</option>
-                  <option value="6">6 Cuotas</option>
-                  <option value="9">9 Cuotas</option>
-                  <option value="12">12 Cuotas</option>
-                </select>
+                <span className={styles.label}>Tipos de precio a exportar:</span>
+                <div className={styles.tipoChecks}>
+                  {[
+                    { key: 'clasica', label: 'Clásica' },
+                    { key: '3', label: '3 cuotas' },
+                    { key: '6', label: '6 cuotas' },
+                    { key: '9', label: '9 cuotas' },
+                    { key: '12', label: '12 cuotas' },
+                  ].map(({ key, label }) => (
+                    <label key={key} className={styles.tipoCheck}>
+                      <input
+                        type="checkbox"
+                        checked={!!tiposClasica[key]}
+                        onChange={() => toggleTipoClasica(key)}
+                      />
+                      {label}
+                    </label>
+                  ))}
+                </div>
               </div>
 
               <div className={styles.formGroup}>
@@ -1402,22 +1443,29 @@ export default function ExportModal({
               {renderRedondeoCheckbox()}
 
               <p className={styles.description}>
-                Exporta precios de PVP (Listas 12, 18, 19, 20, 21). Usa precios base de lista PVP.
+                Exporta precios de PVP (listas 12, 18, 19, 20, 21). Podés tildar varios tipos: el Excel trae una hoja por cada uno (EAN, MLA, Monto).
               </p>
 
               <div className={styles.formGroup}>
-                <label className={styles.label}>Tipo de precio a exportar:</label>
-                <select
-                  value={tipoCuotasPVP}
-                  onChange={(e) => setTipoCuotasPVP(e.target.value)}
-                  className={styles.input}
-                >
-                  <option value="pvp">PVP Base</option>
-                  <option value="pvp_3">PVP 3 Cuotas</option>
-                  <option value="pvp_6">PVP 6 Cuotas</option>
-                  <option value="pvp_9">PVP 9 Cuotas</option>
-                  <option value="pvp_12">PVP 12 Cuotas</option>
-                </select>
+                <span className={styles.label}>Tipos de precio a exportar:</span>
+                <div className={styles.tipoChecks}>
+                  {[
+                    { key: 'pvp', label: 'PVP' },
+                    { key: 'pvp_3', label: 'PVP 3' },
+                    { key: 'pvp_6', label: 'PVP 6' },
+                    { key: 'pvp_9', label: 'PVP 9' },
+                    { key: 'pvp_12', label: 'PVP 12' },
+                  ].map(({ key, label }) => (
+                    <label key={key} className={styles.tipoCheck}>
+                      <input
+                        type="checkbox"
+                        checked={!!tiposPVP[key]}
+                        onChange={() => toggleTipoPVP(key)}
+                      />
+                      {label}
+                    </label>
+                  ))}
+                </div>
               </div>
 
               <div className={styles.formGroup}>

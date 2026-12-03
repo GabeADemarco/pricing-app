@@ -46,7 +46,7 @@ Filtro de auditoría (panel **Auditoría**): usuario que modificó, tipo de modi
 ## Botones y acciones
 
 - **Limpiar**: borra todos los filtros.
-- **Exportar**: abre la exportación.
+- **Exportar**: abre la exportación. En **Clásica** y **PVP** podés tildar varios tipos de precio a la vez (cada solapa con su propia selección): el Excel trae **una hoja por tipo** tildado, con columnas **EAN**, **MLA** y **Monto** (un MLA no se duplica si aparece en Web y en PVP).
 - **Calcular Web Transf.**: cálculo masivo (si tenés permiso).
 - **Calcular PVP**: cálculo masivo de PVP (si tenés permiso).
 - **Acciones masivas**: acciones sobre el conjunto filtrado (si tenés permiso).

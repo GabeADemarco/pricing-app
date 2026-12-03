@@ -63,6 +63,167 @@ def _requerir_permiso_exportar(db: Session, current_user: Usuario, tipo: str) ->
         raise HTTPException(status_code=403, detail=f"No tienes permiso para exportar {lista}")
 
 
+# Fixed sheet order for multi-select Clásica / PVP exports (Chicho 2026-12-03).
+_TIPO_CUOTAS_CLASICA_ORDER = ("clasica", "3", "6", "9", "12")
+_TIPO_CUOTAS_PVP_ORDER = ("pvp", "pvp_3", "pvp_6", "pvp_9", "pvp_12")
+_TIPO_CUOTAS_KNOWN = set(_TIPO_CUOTAS_CLASICA_ORDER) | set(_TIPO_CUOTAS_PVP_ORDER)
+
+# Each tipo maps to the ERP price-list ids whose MLAs belong on that sheet.
+# Clásica/cuotas pull Web + PVP lists (same list price); pure PVP tipos pull only the PVP list.
+_TIPO_CUOTAS_TO_PRLI: dict[str, list[int]] = {
+    "clasica": [4, 12],
+    "3": [17, 18],
+    "6": [14, 19],
+    "9": [13, 20],
+    "12": [23, 21],
+    "pvp": [12],
+    "pvp_3": [18],
+    "pvp_6": [19],
+    "pvp_9": [20],
+    "pvp_12": [21],
+}
+
+_TIPO_CUOTAS_SHEET_TITLE: dict[str, str] = {
+    "clasica": "Clasica",
+    "3": "3 cuotas",
+    "6": "6 cuotas",
+    "9": "9 cuotas",
+    "12": "12 cuotas",
+    "pvp": "PVP",
+    "pvp_3": "PVP 3",
+    "pvp_6": "PVP 6",
+    "pvp_9": "PVP 9",
+    "pvp_12": "PVP 12",
+}
+
+
+def _parse_tipos_cuotas(tipo_cuotas: str) -> list[str]:
+    """Parse `tipo_cuotas` as a single value or CSV; return fixed-order unique tipos.
+
+    Clásica-family and PVP-family must not be mixed in one request (separate modal tabs).
+    """
+    raw = [part.strip() for part in (tipo_cuotas or "").split(",") if part.strip()]
+    if not raw:
+        raise HTTPException(status_code=400, detail="Seleccioná al menos un tipo de precio")
+    unknown = sorted({t for t in raw if t not in _TIPO_CUOTAS_KNOWN})
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail=f"tipo_cuotas inválido: {', '.join(unknown)}",
+        )
+    is_pvp = all(t.startswith("pvp") for t in raw)
+    is_clasica = all(not t.startswith("pvp") for t in raw)
+    if not (is_pvp or is_clasica):
+        raise HTTPException(
+            status_code=400,
+            detail="No se pueden mezclar tipos Clásica y PVP en la misma exportación",
+        )
+    order = _TIPO_CUOTAS_PVP_ORDER if is_pvp else _TIPO_CUOTAS_CLASICA_ORDER
+    selected = set(raw)
+    return [t for t in order if t in selected]
+
+
+def _precio_para_tipo_cuotas(
+    tipo: str,
+    *,
+    precio_clasica: float,
+    participa_rebate: bool | None,
+    porcentaje_rebate: float | None,
+    precio_3: float | None,
+    precio_6: float | None,
+    precio_9: float | None,
+    precio_12: float | None,
+    precio_pvp: float | None,
+    precio_pvp_3: float | None,
+    precio_pvp_6: float | None,
+    precio_pvp_9: float | None,
+    precio_pvp_12: float | None,
+    porcentaje_adicional: float,
+) -> float | None:
+    """ProductoPricing amount for one tipo, or None when that price is missing (skip row)."""
+    if tipo == "clasica":
+        if participa_rebate and porcentaje_rebate:
+            precio_rebate = precio_clasica * (1 + float(porcentaje_rebate) / 100)
+            return precio_rebate * (1 + porcentaje_adicional / 100)
+        return float(precio_clasica)
+    precios = {
+        "3": precio_3,
+        "6": precio_6,
+        "9": precio_9,
+        "12": precio_12,
+        "pvp": precio_pvp,
+        "pvp_3": precio_pvp_3,
+        "pvp_6": precio_pvp_6,
+        "pvp_9": precio_pvp_9,
+        "pvp_12": precio_pvp_12,
+    }
+    if tipo in precios:
+        valor = precios[tipo]
+        if not valor:
+            return None
+        # porcentaje_adicional only applies on the clasica+rebate path above (historical behavior).
+        return float(valor)
+    return float(precio_clasica)
+
+
+def _formatear_monto_export(
+    precio_exportar: float,
+    *,
+    tipo: str,
+    currency_id: int,
+    dolar_ajustado: float | None,
+    redondear: bool,
+) -> str:
+    if currency_id == 2 and dolar_ajustado:
+        return f"{(precio_exportar / dolar_ajustado):.2f}"
+    if tipo.startswith("pvp"):
+        return f"{float(precio_exportar):.2f}"
+    if redondear:
+        return str(int(round(precio_exportar / 10) * 10))
+    return f"{float(precio_exportar):.2f}"
+
+
+def _mlas_por_item_deduped(
+    db: Session,
+    item_ids: list[int],
+    prli_ids: list[int],
+    filtro_tiendas_oficiales_mla: object | None,
+) -> dict[int, list[str]]:
+    """MLAs per item for the given price lists, deduplicated by publication id (order kept)."""
+    from app.models.mercadolibre_item_publicado import MercadoLibreItemPublicado
+
+    if not item_ids or not prli_ids:
+        return {}
+
+    query_publicaciones = db.query(
+        MercadoLibreItemPublicado.item_id, MercadoLibreItemPublicado.mlp_publicationID
+    ).filter(
+        MercadoLibreItemPublicado.item_id.in_(item_ids),
+        MercadoLibreItemPublicado.prli_id.in_(prli_ids),
+        MercadoLibreItemPublicado.mlp_id.isnot(None),
+        or_(
+            MercadoLibreItemPublicado.optval_statusId == 2,
+            MercadoLibreItemPublicado.optval_statusId == 3,
+            MercadoLibreItemPublicado.optval_statusId == 6,
+            MercadoLibreItemPublicado.optval_statusId.is_(None),
+        ),
+    )
+    if filtro_tiendas_oficiales_mla is not None:
+        query_publicaciones = query_publicaciones.filter(filtro_tiendas_oficiales_mla)
+
+    mla_por_item: dict[int, list[str]] = {}
+    seen_por_item: dict[int, set[str]] = {}
+    for item_id, mla_id in query_publicaciones.all():
+        if not mla_id:
+            continue
+        seen = seen_por_item.setdefault(item_id, set())
+        if mla_id in seen:
+            continue
+        seen.add(mla_id)
+        mla_por_item.setdefault(item_id, []).append(mla_id)
+    return mla_por_item
+
+
 def _cargar_precios_mlwebhook(mla_ids: list[str]) -> dict[str, float]:
     """
     Consulta ml_previews (DB webhook) para obtener el precio publicado en ML
@@ -1222,7 +1383,11 @@ def exportar_web_transferencia(
 def exportar_clasica(
     porcentaje_adicional: float = Query(0, description="Porcentaje adicional sobre rebate"),
     tipo_cuotas: str = Query(
-        "clasica", description="Tipo de cuotas: clasica, 3, 6, 9, 12, pvp, pvp_3, pvp_6, pvp_9, pvp_12"
+        "clasica",
+        description=(
+            "Uno o más tipos (CSV): clasica,3,6,9,12 o pvp,pvp_3,pvp_6,pvp_9,pvp_12. "
+            "Una hoja por tipo; no mezclar familias Clásica y PVP."
+        ),
     ),
     currency_id: int = Query(1, description="ID de moneda: 1=ARS, 2=USD"),
     offset_dolar: float = Query(0, description="Offset en pesos para ajustar el dólar"),
@@ -1273,9 +1438,10 @@ def exportar_clasica(
     current_user: Usuario = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Exporta precios de Clásica. Si tiene rebate activo, aplica % sobre precio rebate. Los `tipo_cuotas` pvp* son
-    la lista PVP, con su propio permiso. Por POST, `body.item_ids` acota a esos productos (`ExportItemIdsBody`)."""
-    _requerir_permiso_exportar(db, current_user, "pvp" if tipo_cuotas.startswith("pvp") else "clasica")
+    """Exporta precios Clásica/PVP. `tipo_cuotas` admite CSV (una hoja por tipo). Si tiene rebate activo, aplica %
+    sobre precio rebate. Los tipos pvp* usan el permiso PVP. Por POST, `body.item_ids` acota productos."""
+    tipos = _parse_tipos_cuotas(tipo_cuotas)
+    _requerir_permiso_exportar(db, current_user, "pvp" if tipos[0].startswith("pvp") else "clasica")
     from io import BytesIO
     from openpyxl import Workbook
     from app.models.tipo_cambio import TipoCambio
@@ -1674,195 +1840,73 @@ def exportar_clasica(
         if tipo_cambio:
             dolar_ajustado = float(tipo_cambio.venta) + offset_dolar
 
-    # Determinar qué prli_ids corresponden al tipo de cuotas seleccionado
-    # Cada tipo tiene una lista Web y una PVP (ambas representan el mismo precio)
-    # Mapeo tipo_cuotas -> [prli_id_web, prli_id_pvp]
-    tipo_cuotas_to_prli = {
-        "clasica": [4, 12],  # Clásica Web + PVP
-        "3": [17, 18],  # 3 Cuotas Web + PVP
-        "6": [14, 19],  # 6 Cuotas Web + PVP
-        "9": [13, 20],  # 9 Cuotas Web + PVP
-        "12": [23, 21],  # 12 Cuotas Web + PVP
-        "pvp": [12],  # PVP Base (solo lista 12)
-        "pvp_3": [18],  # PVP 3 Cuotas (solo lista 18)
-        "pvp_6": [19],  # PVP 6 Cuotas (solo lista 19)
-        "pvp_9": [20],  # PVP 9 Cuotas (solo lista 20)
-        "pvp_12": [21],  # PVP 12 Cuotas (solo lista 21)
-    }
-
-    prli_ids_seleccionados = tipo_cuotas_to_prli.get(tipo_cuotas, [])
-
-    # Obtener MLA IDs para cada producto de la lista seleccionada
-    from app.models.mercadolibre_item_publicado import MercadoLibreItemPublicado
-
-    # Filtro de tiendas oficiales (MLA): se inyecta como AND directo en la query
-    # primaria de MercadoLibreItemPublicado (no necesita subquery porque la query
-    # ya está sobre ese modelo). Distinto de `tienda_oficial` (singular, scope producto).
+    # Filtro de tiendas oficiales (MLA). Distinto de `tienda_oficial` (scope producto).
     parsed_tiendas_oficiales = _parsear_tiendas_oficiales_mla(tiendas_oficiales)
     filtro_tiendas_oficiales_mla = (
         _build_filtro_tiendas_oficiales_mla(parsed_tiendas_oficiales) if parsed_tiendas_oficiales is not None else None
     )
 
-    # Crear diccionario: item_id -> [mla_ids]
-    mla_por_item = {}
-
-    if prli_ids_seleccionados:
-        # Consultar publicaciones de AMBAS listas (Web y PVP) para el tipo seleccionado
-        # optval_statusId: 2 = Publicada, 3 = Pausada, 5 = Finalizada, 6 = Pausada Forzada, 10 = Des-Enlazada
-        item_ids = [p[0] for p in productos]
-
-        query_publicaciones = db.query(
-            MercadoLibreItemPublicado.item_id, MercadoLibreItemPublicado.mlp_publicationID
-        ).filter(
-            MercadoLibreItemPublicado.item_id.in_(item_ids),
-            MercadoLibreItemPublicado.prli_id.in_(prli_ids_seleccionados),
-            MercadoLibreItemPublicado.mlp_id.isnot(None),
-            # Incluir publicadas (2), pausadas (3), pausadas forzadas (6)
-            # Excluir finalizadas (5) y des-enlazadas (10)
-            or_(
-                MercadoLibreItemPublicado.optval_statusId == 2,
-                MercadoLibreItemPublicado.optval_statusId == 3,
-                MercadoLibreItemPublicado.optval_statusId == 6,
-                MercadoLibreItemPublicado.optval_statusId.is_(None),
-            ),
-        )
-        if filtro_tiendas_oficiales_mla is not None:
-            query_publicaciones = query_publicaciones.filter(filtro_tiendas_oficiales_mla)
-
-        publicaciones = query_publicaciones.all()
-
-        # Agrupar MLAs por item_id. Web+PVP prli lists can share the same
-        # mlp_publicationID — keep the first occurrence only (dedupe).
-        seen_mla_por_item: dict[int, set[str]] = {}
-        for item_id, mla_id in publicaciones:
-            if not mla_id:
-                continue
-            seen = seen_mla_por_item.setdefault(item_id, set())
-            if mla_id in seen:
-                continue
-            seen.add(mla_id)
-            mla_por_item.setdefault(item_id, []).append(mla_id)
-
-    # Determinar el número máximo de MLAs que tiene cualquier producto
-    max_mlas = max([len(mlas) for mlas in mla_por_item.values()]) if mla_por_item else 0
-
-    # Crear Excel
+    item_ids = [p[0] for p in productos]
+    # One sheet per selected tipo (fixed order). Columns: EAN, MLA, Monto — one row per MLA.
     wb = Workbook()
-    ws = wb.active
-    ws.title = tipo_cuotas.title()
+    wb.remove(wb.active)
 
-    # Header - Columnas base + una columna por cada MLA
-    header = ["Código/EAN", "Precio", "ID Moneda"]
-    for i in range(max_mlas):
-        header.append(f"MLA {i + 1}")
-    ws.append(header)
+    for tipo in tipos:
+        prli_ids = _TIPO_CUOTAS_TO_PRLI.get(tipo, [])
+        mla_por_item = _mlas_por_item_deduped(db, item_ids, prli_ids, filtro_tiendas_oficiales_mla)
+        ws = wb.create_sheet(title=_TIPO_CUOTAS_SHEET_TITLE.get(tipo, tipo))
+        ws.append(["EAN", "MLA", "Monto"])
 
-    # Datos
-    for (
-        item_id,
-        codigo,
-        precio_clasica,
-        participa_rebate,
-        porcentaje_rebate,
-        precio_3,
-        precio_6,
-        precio_9,
-        precio_12,
-        precio_pvp,
-        precio_pvp_3,
-        precio_pvp_6,
-        precio_pvp_9,
-        precio_pvp_12,
-    ) in productos:
-        # Determinar qué precio usar según tipo_cuotas
-        if tipo_cuotas == "clasica":
-            # Si tiene rebate activo, calcular precio rebate y aplicar % adicional
-            if participa_rebate and porcentaje_rebate:
-                precio_rebate = precio_clasica * (1 + float(porcentaje_rebate) / 100)
-                precio_exportar = precio_rebate * (1 + porcentaje_adicional / 100)
-            else:
-                # Si no tiene rebate, usar precio clásica sin modificar
-                precio_exportar = precio_clasica
-        elif tipo_cuotas == "3":
-            # Si no hay precio de 3 cuotas, saltar este producto
-            if not precio_3:
+        for (
+            item_id,
+            codigo,
+            precio_clasica,
+            participa_rebate,
+            porcentaje_rebate,
+            precio_3,
+            precio_6,
+            precio_9,
+            precio_12,
+            precio_pvp,
+            precio_pvp_3,
+            precio_pvp_6,
+            precio_pvp_9,
+            precio_pvp_12,
+        ) in productos:
+            precio_exportar = _precio_para_tipo_cuotas(
+                tipo,
+                precio_clasica=precio_clasica,
+                participa_rebate=participa_rebate,
+                porcentaje_rebate=porcentaje_rebate,
+                precio_3=precio_3,
+                precio_6=precio_6,
+                precio_9=precio_9,
+                precio_12=precio_12,
+                precio_pvp=precio_pvp,
+                precio_pvp_3=precio_pvp_3,
+                precio_pvp_6=precio_pvp_6,
+                precio_pvp_9=precio_pvp_9,
+                precio_pvp_12=precio_pvp_12,
+                porcentaje_adicional=porcentaje_adicional,
+            )
+            if precio_exportar is None:
                 continue
-            precio_exportar = float(precio_3)
-        elif tipo_cuotas == "6":
-            # Si no hay precio de 6 cuotas, saltar este producto
-            if not precio_6:
-                continue
-            precio_exportar = float(precio_6)
-        elif tipo_cuotas == "9":
-            # Si no hay precio de 9 cuotas, saltar este producto
-            if not precio_9:
-                continue
-            precio_exportar = float(precio_9)
-        elif tipo_cuotas == "12":
-            # Si no hay precio de 12 cuotas, saltar este producto
-            if not precio_12:
-                continue
-            precio_exportar = float(precio_12)
-        elif tipo_cuotas == "pvp":
-            # Usar precio PVP clásico (sin cuotas)
-            if not precio_pvp:
-                continue
-            precio_exportar = float(precio_pvp)
-        elif tipo_cuotas == "pvp_3":
-            # Si no hay precio PVP 3 cuotas, saltar este producto
-            if not precio_pvp_3:
-                continue
-            precio_exportar = float(precio_pvp_3)
-        elif tipo_cuotas == "pvp_6":
-            # Si no hay precio PVP 6 cuotas, saltar este producto
-            if not precio_pvp_6:
-                continue
-            precio_exportar = float(precio_pvp_6)
-        elif tipo_cuotas == "pvp_9":
-            # Si no hay precio PVP 9 cuotas, saltar este producto
-            if not precio_pvp_9:
-                continue
-            precio_exportar = float(precio_pvp_9)
-        elif tipo_cuotas == "pvp_12":
-            # Si no hay precio PVP 12 cuotas, saltar este producto
-            if not precio_pvp_12:
-                continue
-            precio_exportar = float(precio_pvp_12)
-        else:
-            precio_exportar = precio_clasica
 
-        # Si es USD, dividir por dólar ajustado
-        if currency_id == 2 and dolar_ajustado:
-            precio_final = precio_exportar / dolar_ajustado
-            # Para USD, redondear a 2 decimales
-            precio_str = f"{precio_final:.2f}"
-        elif tipo_cuotas.startswith("pvp"):
-            # Para PVP en ARS, exportar precio exacto sin redondear
-            precio_str = f"{float(precio_exportar):.2f}"
-        elif redondear:
-            # Para ARS (clásica/cuotas), redondear a múltiplo de 10
-            precio_final = round(precio_exportar / 10) * 10
-            precio_str = str(int(precio_final))
-        else:
-            # Redondeo desactivado: exportar el precio exacto
-            precio_str = f"{float(precio_exportar):.2f}"
+            precio_str = _formatear_monto_export(
+                precio_exportar,
+                tipo=tipo,
+                currency_id=currency_id,
+                dolar_ajustado=dolar_ajustado,
+                redondear=redondear,
+            )
+            mlas = mla_por_item.get(item_id, [])
+            if not mlas:
+                # Keep EAN+Monto visible when the product has no MLA on these lists.
+                ws.append([str(codigo), "", precio_str])
+                continue
+            for mla_id in mlas:
+                ws.append([str(codigo), mla_id, precio_str])
 
-        # Obtener MLAs de la lista seleccionada para este item
-        mlas = mla_por_item.get(item_id, [])
-
-        # Crear fila con columnas base
-        fila = [str(codigo), precio_str, str(currency_id)]
-
-        # Agregar cada MLA en su propia columna
-        for i in range(max_mlas):
-            if i < len(mlas):
-                fila.append(mlas[i])
-            else:
-                fila.append("")  # Columna vacía si no hay MLA
-
-        ws.append(fila)
-
-    # Guardar en memoria
     output = BytesIO()
     wb.save(output)
     output.seek(0)
