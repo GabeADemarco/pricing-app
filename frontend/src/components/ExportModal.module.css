@@ -113,6 +113,28 @@
   flex: 1;
 }
 
+.tipoChecks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.tipoCheck {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--cf-text-primary);
+  cursor: pointer;
+}
+
+.tipoCheck input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  cursor: pointer;
+}
+
 .filterInfo {
   margin-top: 8px;
   font-size: 13px;
@@ -151,7 +173,7 @@
 .input:focus {
   outline: none;
   border-color: var(--brand-primary);
-  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
+  box-shadow: 0 0 0 3px var(--cf-accent-blue-light);
 }
 
 .select {
@@ -168,7 +190,7 @@
 .select:focus {
   outline: none;
   border-color: var(--brand-primary);
-  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
+  box-shadow: 0 0 0 3px var(--cf-accent-blue-light);
 }
 
 .select option {
